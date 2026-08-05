@@ -1,0 +1,20 @@
+{
+  "inbounds": {},
+  "outbounds": {
+    "servers": {
+      "direct": {"type": "direct"}
+    },
+    "final_outbound": "direct"
+  },
+  "router": {"default_mode": "direct", "rules": []},
+  "dns": {
+    "servers": {
+      "local": {"type": "udp", "address": "223.5.5.5", "port": 53, "outbound": "direct"}
+    },
+    "default_server": "local"
+  },
+  "cache": {},
+  "observe": {"enabled": true, "log_interval": 30},
+  "api": {"address": "127.0.0.1", "port": 1235, "password": ""},
+  "log": {"level": "info"}
+}

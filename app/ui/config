@@ -1,0 +1,15 @@
+{
+  ".url": {
+    "quicproxy-fpk.Application": {
+      "noDisplay": false,
+      "allUsers": false,
+      "fileTypes": [],
+      "control": {"accessPerm": "readonly", "fullUrlPerm": "readonly"},
+      "protocol": "http",
+      "title": "QuicProxy",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "url": "/cgi/ThirdParty/quicproxy-fpk/index.cgi/"
+    }
+  }
+}

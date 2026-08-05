@@ -1,0 +1,16 @@
+#!/bin/bash
+set -u
+DATA_ROOT="${TRIM_DATA_SHARE_PATHS:-}"
+DATA_ROOT="${DATA_ROOT%%:*}"
+TRIM_PKGVAR="${TRIM_PKGVAR:-/var/apps/quicproxy-fpk/var}"
+PACKAGE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TRIM_APPDEST="${TRIM_APPDEST:-$PACKAGE_ROOT}"
+for candidate in "${TRIM_APPDEST}" "${PACKAGE_ROOT}/target" "${PACKAGE_ROOT}" "${PACKAGE_ROOT}/app"; do
+    if [ -x "${candidate}/bin/quicproxy" ]; then TRIM_APPDEST="$candidate"; break; fi
+done
+DATA_ROOT="${DATA_ROOT:-${TRIM_PKGVAR}}"
+mkdir -p "${DATA_ROOT}"
+if [ -x "${TRIM_APPDEST}/bin/quicproxy" ]; then
+    "$(dirname "$0")/main" start || true
+fi
+exit 0

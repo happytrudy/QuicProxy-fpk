@@ -1,0 +1,171 @@
+#!/bin/bash
+set -u
+
+PACKAGE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TRIM_APPDEST="${TRIM_APPDEST:-$PACKAGE_ROOT}"
+for candidate in "${TRIM_APPDEST}" "${PACKAGE_ROOT}/target" "${PACKAGE_ROOT}" "${PACKAGE_ROOT}/app"; do
+    if [ -x "${candidate}/bin/quicproxy" ]; then
+        TRIM_APPDEST="$candidate"
+        break
+    fi
+done
+
+TRIM_PKGVAR="${TRIM_PKGVAR:-/var/apps/quicproxy-fpk/var}"
+APP_BIN="${TRIM_APPDEST}/bin/quicproxy"
+DATA_ROOT="${TRIM_DATA_SHARE_PATHS:-}"
+DATA_ROOT="${DATA_ROOT%%:*}"
+DATA_ROOT="${DATA_ROOT:-${TRIM_PKGVAR}}"
+MANAGE_HOST="${QUICPROXY_MANAGE_HOST:-0.0.0.0}"
+MANAGE_PORT="${QUICPROXY_MANAGE_PORT:-8080}"
+MANAGER_PID_FILE="${DATA_ROOT}/quicproxy-manager.pid"
+LOG_FILE="${DATA_ROOT}/quicproxy-manager.log"
+SHARE_FILE="${DATA_ROOT}/share-link"
+PASSWORD_FILE="${DATA_ROOT}/manage-password"
+PERSIST_FILE="${DATA_ROOT}/persist.json"
+
+log_msg() {
+    mkdir -p "${DATA_ROOT}" "${TRIM_PKGVAR}"
+    printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"${LOG_FILE}"
+}
+
+fail_msg() {
+    local message="$1"
+    log_msg "ERROR: ${message}"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$message" >"${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    fi
+    return 1
+}
+
+read_pid() {
+    [ -r "$1" ] || return 1
+    local p
+    p=$(head -n1 "$1" | tr -d '[:space:]')
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$p"
+}
+
+ensure_password() {
+    mkdir -p "$DATA_ROOT" "$TRIM_PKGVAR" || return 1
+    if [ ! -s "$PASSWORD_FILE" ]; then
+        local password
+        password=$(openssl rand -hex 12 2>/dev/null || (od -An -N18 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | cut -c1-24))
+        [ -n "$password" ] || return 1
+        umask 077
+        printf '%s\n' "$password" >"$PASSWORD_FILE"
+        chmod 600 "$PASSWORD_FILE"
+        log_msg 'Generated management API password'
+    fi
+}
+
+manager_status() {
+    local p password
+    p=$(read_pid "$MANAGER_PID_FILE") || return 1
+    kill -0 "$p" 2>/dev/null || return 1
+    command -v curl >/dev/null 2>&1 || return 0
+    password=$(cat "$PASSWORD_FILE" 2>/dev/null) || return 1
+    curl -fsS --max-time 1 -H "Authorization: ${password}" \
+        "http://127.0.0.1:${MANAGE_PORT}/api/health" >/dev/null 2>&1
+}
+
+api_request() {
+    local method="$1" path="$2" body="${3:-}" password
+    command -v curl >/dev/null 2>&1 || return 1
+    password=$(cat "$PASSWORD_FILE" 2>/dev/null) || return 1
+    local args=(--silent --show-error --fail --max-time 10 -X "$method" -H "Authorization: ${password}")
+    if [ -n "$body" ]; then
+        args+=(-H 'Content-Type: application/json' --data-binary "$body")
+    fi
+    curl "${args[@]}" "http://127.0.0.1:${MANAGE_PORT}${path}" >/dev/null
+}
+
+json_escape() {
+    local line escaped first=1
+    while IFS= read -r line || [ -n "$line" ]; do
+        escaped=$(printf '%s' "$line" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+        [ "$first" = 1 ] || printf '\\n'
+        printf '%s' "$escaped"
+        first=0
+    done
+}
+
+start_manager() {
+    if ! ensure_password; then
+        fail_msg 'Cannot create management API password'
+        return 1
+    fi
+    manager_status && return 0
+    [ -x "$APP_BIN" ] || { fail_msg "QuicProxy binary not found: $APP_BIN"; return 1; }
+    [ -d "${TRIM_APPDEST}/www" ] || { fail_msg "QuicProxy Web UI not found: ${TRIM_APPDEST}/www"; return 1; }
+    mkdir -p "$DATA_ROOT" "$TRIM_PKGVAR" || { fail_msg "Cannot create data directory: $DATA_ROOT"; return 1; }
+
+    local old_pid
+    old_pid=$(read_pid "$MANAGER_PID_FILE" 2>/dev/null || true)
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+        kill -TERM "$old_pid" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f "$MANAGER_PID_FILE"
+
+    local password
+    password=$(cat "$PASSWORD_FILE")
+    log_msg 'Starting QuicProxy management server'
+    nohup "$APP_BIN" --manage --host "$MANAGE_HOST" --port "$MANAGE_PORT" \
+        --password "$password" --core-path "$APP_BIN" --work-dir "$DATA_ROOT" \
+        --persist-file "$(basename "$PERSIST_FILE")" --web-dir "${TRIM_APPDEST}/www" \
+        >>"$LOG_FILE" 2>&1 </dev/null &
+    local p=$!
+    printf '%s\n' "$p" >"$MANAGER_PID_FILE"
+
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if manager_status; then
+            return 0
+        fi
+        kill -0 "$p" 2>/dev/null || break
+        sleep 1
+    done
+    fail_msg 'QuicProxy management server failed to start; see manager log'
+}
+
+start_core() {
+    [ -s "$SHARE_FILE" ] && [ -s "$DATA_ROOT/config.json" ] || return 0
+    local config body
+    config=$(<"$DATA_ROOT/config.json")
+    body=$(printf '%s' "$config" | json_escape)
+    api_request PUT /api/core/config "{\"config\":\"$body\"}" || {
+        log_msg 'Failed to load core configuration'
+        return 1
+    }
+    api_request POST /api/core/start || log_msg 'Core start failed; inspect Web UI status and logs'
+}
+
+apply_config() {
+    if [ -s "$SHARE_FILE" ] && [ -s "$DATA_ROOT/config.json" ]; then
+        start_core
+    else
+        api_request POST /api/core/stop || true
+    fi
+}
+
+stop_manager() {
+    api_request POST /api/core/stop || true
+    local p
+    p=$(read_pid "$MANAGER_PID_FILE" 2>/dev/null || true)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        kill -TERM "$p" 2>/dev/null || true
+    fi
+    rm -f "$MANAGER_PID_FILE"
+}
+
+case "${1:-}" in
+    ensure-password) ensure_password ;;
+    start) start_manager && start_core ;;
+    apply) apply_config ;;
+    stop) stop_manager ;;
+    restart) stop_manager; start_manager && start_core ;;
+    status) manager_status ;;
+    core-status) api_request GET /api/core/status ;;
+    log) [ -r "$LOG_FILE" ] && tail -n300 "$LOG_FILE" || printf '暂无日志\n' ;;
+    *) printf 'Usage: %s {ensure-password|start|apply|stop|restart|status|core-status|log}\n' "$0" >&2; exit 1 ;;
+esac

@@ -1,0 +1,71 @@
+#!/bin/bash
+set -eu
+
+out_file=${2:-}
+link=${1:-}
+[ -n "$out_file" ] || { printf '用法: %s LINK OUTPUT\n' "$0" >&2; exit 2; }
+[ -n "$link" ] || { printf '分享连接为空\n' >&2; exit 2; }
+
+decode() {
+  local value=$1
+  value=${value//+/ }
+  value=$(printf '%s' "$value" | sed -e 's/%21/!/Ig' -e 's/%23/#/Ig' -e 's/%24/$/Ig' -e 's/%26/\&/Ig' -e 's/%27/'"'"'/Ig' -e 's/%28/(/Ig' -e 's/%29/)/Ig' -e 's/%2A/*/Ig' -e 's/%2B/+/Ig' -e 's/%2C/,/Ig' -e 's/%2F/\//Ig' -e 's/%3A/:/Ig' -e 's/%3B/;/Ig' -e 's/%3D/=/Ig' -e 's/%3F/?/Ig' -e 's/%40/@/Ig' -e 's/%5B/[/Ig' -e 's/%5D/]/Ig' -e 's/%25/%/Ig')
+  printf '%s' "$value"
+}
+json_escape() { sed ':a;N;$!ba;s/\\/\\\\/g;s/"/\\"/g;s/\n/\\n/g'; }
+get_query() {
+  local key=$1 query=$2 pair k v
+  IFS='&' read -ra pairs <<< "$query"
+  for pair in "${pairs[@]}"; do
+    k=${pair%%=*}; v=${pair#*=}
+    [ "$k" = "$key" ] && { decode "$v"; return; }
+  done
+}
+
+scheme=${link%%://*}
+rest=${link#*://}
+[ "$rest" != "$link" ] || { printf '分享连接必须包含协议前缀\n' >&2; exit 2; }
+fragment=${rest#*#}; [ "$fragment" = "$rest" ] && fragment=''; rest=${rest%%#*}
+query=${rest#*\?}; [ "$query" = "$rest" ] && query=''; authority=${rest%%\?*}
+userinfo=${authority%@*}; hostport=${authority##*@}
+[ "$userinfo" != "$authority" ] || userinfo=''
+host=${hostport%:*}; port=${hostport##*:}
+[ -n "$host" ] && [ "$host" != "$hostport" ] && [ "$port" -ge 1 ] 2>/dev/null || { printf '分享连接地址或端口无效\n' >&2; exit 2; }
+tag=$(decode "$fragment"); [ -n "$tag" ] || tag=proxy
+sni=$(get_query sni "$query" || true); [ -n "$sni" ] || sni=www.apple.com
+zero_rtt=$(get_query zero_rtt "$query" || true); [ -n "$zero_rtt" ] || zero_rtt=true
+insecure=$(get_query insecure "$query" || true); [ -n "$insecure" ] || insecure=true
+host=$(decode "$host"); host=${host#[}; host=${host%]}; port=${port//[^0-9]/}
+tag=$(printf '%s' "$tag" | json_escape); host=$(printf '%s' "$host" | json_escape); sni=$(printf '%s' "$sni" | json_escape)
+
+case "$scheme" in
+  sq|shadowquic)
+    username=${userinfo%%:*}; password=${userinfo#*:}
+    [ "$username" != "$userinfo" ] && [ -n "$username" ] && [ -n "$password" ] || { printf 'sq 分享连接需要用户名和密码\n' >&2; exit 2; }
+    username=$(decode "$username" | json_escape); password=$(decode "$password" | json_escape)
+    protocol="\"type\":\"shadowquic\",\"address\":\"$host\",\"port\":$port,\"tls\":{\"enable_jls\":true,\"jls_username\":\"$username\",\"jls_password\":\"$password\",\"zero_rtt\":$zero_rtt,\"sni\":\"$sni\"}"
+    ;;
+  anytls)
+    password=$(decode "$userinfo" | json_escape)
+    [ -n "$password" ] || { printf 'anytls 分享连接需要密码\n' >&2; exit 2; }
+    protocol="\"type\":\"anytls\",\"address\":\"$host\",\"port\":$port,\"password\":\"$password\",\"tls\":{\"enable\":true,\"insecure\":$insecure,\"sni\":\"$sni\"}"
+    ;;
+  trojan)
+    password=$(decode "$userinfo" | json_escape)
+    [ -n "$password" ] || { printf 'trojan 分享连接需要密码\n' >&2; exit 2; }
+    protocol="\"type\":\"trojan\",\"address\":\"$host\",\"port\":$port,\"password\":\"$password\",\"tls\":{\"enable\":true,\"insecure\":$insecure,\"sni\":\"$sni\"}"
+    ;;
+  *) printf '不支持的分享协议: %s\n' "$scheme" >&2; exit 2;;
+esac
+
+mkdir -p "$(dirname "$out_file")"
+cat >"$out_file" <<JSON
+{
+  "inbounds":{"mix_inbound":{"type":"mix","address":"127.0.0.1","port":1101,"set_system_proxy":false}},
+  "outbounds":{"final_outbound":"proxy","servers":{"proxy":{$protocol},"direct":{"type":"direct"}}},
+  "router":{"default_mode":"proxy","default_server":"proxy","rules":[]},
+  "dns":{"servers":{"local":{"type":"udp","address":"223.5.5.5","port":53,"outbound":"direct"}},"default_server":"local"},
+  "cache":{},"observe":{"enabled":true,"log_interval":30},
+  "api":{"address":"127.0.0.1","port":1235,"password":""},"log":{"level":"info"}
+}
+JSON
